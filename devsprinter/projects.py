@@ -18,6 +18,8 @@ Needs a token with project scope: locally `gh auth refresh -s project`,
 in Actions a secret DEVSPRINTER_PROJECT_TOKEN (classic PAT with `project` and `repo`).
 `--dry-run` shows what would change.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os

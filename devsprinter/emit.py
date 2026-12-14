@@ -12,6 +12,8 @@ Always exits with code 0, so the agent is never blocked.
 Env: DEVSPRINTER_HOME (state folder), DEVSPRINTER_TASK, DEVSPRINTER_FEATURE,
 DEVSPRINTER_ACTOR, DEVSPRINTER_NO_PUSH=1 (local log only).
 """
+from __future__ import annotations
+
 import datetime
 import json
 import os

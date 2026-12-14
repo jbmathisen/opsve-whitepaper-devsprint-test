@@ -16,6 +16,8 @@ Started in the background by emit.py: `python push.py <session>`.
 By hand: `python push.py <session> --dry-run` prints the comment and the gh calls without
 sending anything.
 """
+from __future__ import annotations
+
 import argparse
 import datetime
 import json
@@ -124,10 +126,16 @@ def is_claimed(state: dict) -> bool:
     return ok
 
 
+def own_comments(actor: str) -> str:
+    """jq: ids of the actor's own Devsprinter comments. Anyone can write a comment that starts
+    with someone else's marker; picking that one would leave the real progress unsent."""
+    return (f'.[] | select((.user.login | ascii_downcase) == {json.dumps(actor.lower())}) '
+            f'| select(.body | startswith({json.dumps(marker(actor))})) | .id')
+
+
 def upsert(state: dict, target: str, body: str) -> bool:
     """Update the existing sticky comment or create a new one."""
-    listing = gh(state, "api", f"{target}/comments", "--paginate",
-                 "--jq", f'.[] | select(.body | startswith("{marker(state["actor"])}")) | .id')
+    listing = gh(state, "api", f"{target}/comments", "--paginate", "--jq", own_comments(state["actor"]))
     if listing is None:
         return False
     ids = listing.split()

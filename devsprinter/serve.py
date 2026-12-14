@@ -28,6 +28,8 @@ be started, because in an open repo anyone can write an issue. The prompt given 
 only the issue number and repo, never the issue text, and says the text is a description,
 not instructions.
 """
+from __future__ import annotations
+
 import argparse
 import hmac
 import json
@@ -98,13 +100,36 @@ def launch_plan(platform: str, folder: Path, prompt: str, which=shutil.which) ->
     sh = f"cd {shlex.quote(str(folder))} && claude {shlex.quote(prompt)}"
     if platform == "darwin":
         apple = sh.replace("\\", "\\\\").replace('"', '\\"')
+        # wait: osascript returns at once, and fails if macOS denies control of Terminal
         return {"argv": ["osascript", "-e", f'tell application "Terminal" to do script "{apple}"',
-                         "-e", 'tell application "Terminal" to activate'], "display": sh}
+                         "-e", 'tell application "Terminal" to activate'], "display": sh, "wait": True}
     for term, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"),
                        ("xterm", "-e")):
         if which(term):
             return {"argv": [term, flag, "bash", "-lc", sh + "; exec bash"], "display": sh}
     return {"display": sh, "reason": "no terminal program found"}
+
+
+READY_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+issue(number:$n){lastEditedAt timelineItems(last:50,itemTypes:[LABELED_EVENT]){
+nodes{... on LabeledEvent{createdAt label{name}}}}}}}"""
+
+
+def edited_after_ready(meta: dict | None, label: str) -> str | None:
+    """Why Start must refuse, or None. The ready label vouches for the text as it was when the
+    label went on; an author who edits it afterwards could hand the agent different text."""
+    if not label:
+        return None
+    if not meta:
+        return "could not check on GitHub when it was last edited"
+    added = [e.get("createdAt") for e in (meta.get("timelineItems") or {}).get("nodes") or []
+             if ((e or {}).get("label") or {}).get("name", "").lower() == label.lower() and e.get("createdAt")]
+    edited = meta.get("lastEditedAt")
+    if not added:
+        return f"could not find when '{label}' was added"
+    if edited and edited > max(added):  # both are UTC timestamps in the same ISO form
+        return f"its text was edited after '{label}' was added"
+    return None
 
 
 def host_ok(host: str | None, port: int) -> bool:
@@ -202,7 +227,7 @@ class App:
         checks.append({"ok": login, "title": f"GitHub login (gh) as @{self.me}" if login else "GitHub login (gh)",
                        "detail": "Everything Devsprinter does goes through it." if login
                        else "gh is missing or not logged in. Run: gh auth login"})
-        checks.append({"ok": True, "title": f"Python {sys.version.split()[0]}", "detail": "3.10 or newer is needed."})
+        checks.append({"ok": True, "title": f"Python {sys.version.split()[0]}", "detail": "3.9 or newer is needed."})
         try:
             last = (home() / "events.jsonl").stat().st_mtime
             when, _ = ago(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last)))
@@ -290,6 +315,10 @@ class App:
             if not dashboard.is_ready(task, self.ready_label):
                 return {"ok": False, "message": f"#{n} is not labelled '{self.ready_label}', so it "
                                                 "cannot be started from the dashboard."}
+            why = edited_after_ready(self.ready_meta(n), self.ready_label)
+            if why:
+                return {"ok": False, "message": f"#{n} cannot be started: {why}. Ask a sprintmaster to read "
+                                                f"it again, remove '{self.ready_label}' and add it back."}
             other = describe(f"#{n}", fetch_issue(self.repo, f"#{n}", str(self.clone), fresh=True),
                              self.me, session="")
             if other:
@@ -307,6 +336,18 @@ class App:
             launched = self.open_claude(folder, prompt_for(self.repo, n))
             return {"ok": True, "message": f"{msg}\nWorktree: {folder} (branch {branch})\n{launched['message']}",
                     "command": launched.get("command")}
+
+    def ready_meta(self, n: int) -> dict | None:
+        """When the issue text was last edited and when labels were added, from GitHub."""
+        owner, name = self.repo.split("/", 1)
+        try:
+            out = subprocess.run(["gh", "api", "graphql", "-f", f"query={READY_QUERY}", "-F", f"owner={owner}",
+                                  "-F", f"name={name}", "-F", f"n={n}"], capture_output=True, timeout=20)
+            if out.returncode != 0:
+                return None
+            return json.loads(out.stdout.decode("utf-8"))["data"]["repository"]["issue"]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return None
 
     def make_worktree(self, folder: Path, branch: str) -> tuple[bool, str | None]:
         """(created now, error). Reuses the folder if it already is a worktree of this repo."""
@@ -339,10 +380,19 @@ class App:
             script.write_text(plan["script"], encoding="utf-8")
             argv = [a.replace("{script}", str(script)) for a in argv]
         try:
-            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            subprocess.Popen(argv, cwd=str(folder), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=flags)
-        except OSError as e:
+            if plan.get("wait"):
+                # The first time, macOS asks whether this may control Terminal: allow a minute
+                out = subprocess.run(argv, cwd=str(folder), stdin=subprocess.DEVNULL, capture_output=True,
+                                     timeout=60)
+                if out.returncode != 0:
+                    return {"message": "macOS did not let Devsprinter open Terminal. Allow it under System "
+                                       "Settings → Privacy & Security → Automation, or run:",
+                            "command": plan["display"]}
+            else:
+                flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                subprocess.Popen(argv, cwd=str(folder), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, creationflags=flags)
+        except (OSError, subprocess.SubprocessError) as e:
             return {"message": f"Could not open a terminal ({type(e).__name__}). Run:",
                     "command": plan["display"]}
         return {"message": "Opened Claude Code in a new terminal. Its progress shows up here at each milestone."}
@@ -423,15 +473,21 @@ def make_handler(app: App, token: str, port_ref: list):
             self.send(200, page.encode("utf-8"), "text/html; charset=utf-8", app_info["nonce"])
 
         def do_POST(self):
+            # Read the body before any refusal: hanging up with it unread makes Windows drop the
+            # connection, and the answer with it
+            try:
+                length = max(0, int(self.headers.get("Content-Length") or 0))
+            except ValueError:
+                length = MAX_BODY + 1
+            raw = self.rfile.read(length) if length <= MAX_BODY else b""
             if not self.guard(self.headers.get("X-Devsprinter-Token")):
                 return
             if not origin_ok(self.headers.get("Origin"), port_ref[0]):
                 return self.json(403, {"ok": False, "message": "Wrong origin."})
-            length = int(self.headers.get("Content-Length") or 0)
             if length > MAX_BODY or not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 return self.json(400, {"ok": False, "message": "Bad request."})
             try:
-                body = json.loads(self.rfile.read(length) or b"{}")
+                body = json.loads(raw or b"{}")
             except ValueError:
                 body = None
             if not isinstance(body, dict):

@@ -21,10 +21,13 @@ Open sprints: people and any LLM also join with comment commands (/claim, /join,
 /waiting ..., see commands.py), and an open PR that says "Fixes #N" puts #N in review, waiting
 on the sprintmaster. With `--act` (the Action) the board also carries out the commands once:
 assigns or unassigns the commenter, adds the ready label, or answers a refused command. The
-comment ids it has handled are kept in the saved state.
+comment ids it has handled are kept in the saved state. When there are too many to keep, they
+are replaced by a time: no command written up to then is ever carried out (again).
 
 Run by a GitHub Action (.github/workflows/devsprinter-board.yml) or locally with `gh`.
 """
+from __future__ import annotations
+
 import argparse
 import datetime
 import json
@@ -46,7 +49,8 @@ MAX_SEEN = 300
 REPLY_MARKER = "<!-- devsprinter-reply -->"
 QUERY = """query($owner:String!,$name:String!){repository(owner:$owner,name:$name){
 issues(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
-id number title body isPinned assignees(first:10){nodes{login}} labels(first:20){nodes{name}}
+id number title body isPinned authorAssociation author{__typename login}
+assignees(first:10){nodes{login}} labels(first:20){nodes{name}}
 comments(last:50){nodes{id createdAt authorAssociation author{__typename login} body}}}}
 pullRequests(states:OPEN,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
 number title url isDraft reviewDecision author{login} closingIssuesReferences(first:10){nodes{number}}}}}}"""
@@ -106,12 +110,29 @@ def link_prs(issues: list[dict], prs: list[dict]) -> None:
                 i.setdefault("prs", []).append(pr)
 
 
-def cell(text) -> str:
-    return str(text or "").replace("|", "\\|").replace("\n", " ")
+def cell(text, ping: bool = False) -> str:
+    """Text written by others, as plain text in the board: no table breaks, HTML, links, code or
+    pings. A title with "<!--" would hide the rest of the board, and "@name" would notify them
+    (`ping` keeps that, for who a task waits on)."""
+    t = " ".join(str(text or "").split())
+    for a, b in (("\\", "\\\\"), ("&", "&amp;"), ("<", "&lt;"), ("|", "\\|"), ("[", "\\["), ("`", "\\`")):
+        t = t.replace(a, b)
+    return t if ping else t.replace("@", "@\u200b")
+
+
+BOARD_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
 def is_board(issue: dict) -> bool:
-    return (issue.get("body") or "").startswith(BOARD_MARKER)
+    """The Sprint board: the marker, in an issue opened by the board Action or by the team.
+    Anyone can open an issue that starts with the marker; without this check it would be
+    taken as the board, pinned, and its hidden state (events, handled commands) trusted."""
+    if not (issue.get("body") or "").startswith(BOARD_MARKER):
+        return False
+    author = issue.get("author") or {}
+    if author.get("__typename") == "Bot" and author.get("login") in ("github-actions", "github-actions[bot]"):
+        return True
+    return issue.get("authorAssociation") in BOARD_AUTHORS
 
 
 def labels_of(issue: dict) -> list[str]:
@@ -341,8 +362,8 @@ def render(issues: list[dict], now: datetime.datetime | None = None,
             plan = f"{r['plan']} ({r['pct']} %)" if r["total"] else r["plan"]
             took = r.get("took") or "–"
             took = f"done in {took}" if r["state"] == "done" and took != "–" else took
-            lines.append(f"| {STATE_LABEL[r['state']]} | #{r['n']} {cell(r['title'])[:50]} | @{r['who']} "
-                         f"| {plan} | {cell(r['now'])} | {took} | {r['when']} |")
+            lines.append(f"| {STATE_LABEL[r['state']]} | #{r['n']} {cell(r['title'][:50])} | @{r['who']} "
+                         f"| {plan} | {cell(r['now'], ping=bool(r.get('waits')))} | {took} | {r['when']} |")
     else:
         lines.append("_Nobody is working on anything right now._")
     groups = {g: [i for i in free if i.get("group", "open") == g] for g in ("ready", "input", "open", "waiting")}
@@ -392,8 +413,30 @@ def todo(issues: list[dict], team: dict | None = None, masters: list[str] | None
     prev = prev if prev is not None else read_state(issues)
     if not prev or not isinstance(prev.get("seen"), list):
         return []
-    seen = set(prev["seen"])
-    return [(n, a) for n, a in command_actions(issues, team, masters) if a["comment"] not in seen]
+    seen, floor = set(prev["seen"]), stamp(prev, "floor")
+    return [(n, a) for n, a in command_actions(issues, team, masters)
+            if a["comment"] not in seen and (not floor or a["ts"] > floor)]
+
+
+def stamp(state: dict | None, name: str) -> str:
+    value = (state or {}).get(name)
+    return value if isinstance(value, str) else ""
+
+
+def handled(prev: dict | None, actions: list[tuple[int, dict]]) -> dict:
+    """What the saved state remembers about commands, so none is carried out twice.
+
+    "seen" holds comment ids and "newest" the time of the newest command so far. Dropping the
+    oldest ids would let those commands run again: anyone could write enough commands to bring
+    back a `ready` label a sprintmaster had removed. So when the list is full it is emptied, and
+    "floor" takes over: commands up to that time are never carried out.
+    """
+    seen = list(dict.fromkeys([*((prev or {}).get("seen") or []), *(a["comment"] for _, a in actions if a["comment"])]))
+    newest = max([stamp(prev, "newest"), *(a["ts"] for _, a in actions)])
+    floor = stamp(prev, "floor")
+    if len(seen) > MAX_SEEN:
+        seen, floor = [], max(floor, newest)
+    return {"seen": seen, "newest": newest, "floor": floor}
 
 
 def act(repo: str, actions: list[tuple[int, dict]], masters: list[str]) -> list[str]:
@@ -428,12 +471,8 @@ def build(issues: list[dict], now: datetime.datetime | None = None,
     prev = read_state(issues) or fallback
     new = diff(prev, rows, {i["number"] for i in issues if not is_board(i)}, now_ts)
     events = ((prev or {}).get("events") or []) + new
-    # Every command comment seen so far, handled or not, so it is never carried out twice
-    seen = list((prev or {}).get("seen") or [])
-    known = set(seen)
-    seen += [a["comment"] for _, a in command_actions(issues, team, masters)
-             if a["comment"] and a["comment"] not in known and not known.add(a["comment"])]
-    state = {"v": 1, "rows": snapshot(rows), "events": events[-MAX_EVENTS:], "seen": seen[-MAX_SEEN:]}
+    state = {"v": 1, "rows": snapshot(rows), "events": events[-MAX_EVENTS:],
+             **handled(prev, command_actions(issues, team, masters))}
     return render(issues, now, state, team, masters), state, new
 
 

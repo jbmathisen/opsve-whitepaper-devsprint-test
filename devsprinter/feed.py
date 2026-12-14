@@ -13,6 +13,8 @@ With no webhook the script does nothing and exits with 0, so the Action can alwa
 Only the issue number, issue title, account, milestone and plan are sent, never the agent's
 free text (step titles). Webhook addresses are never printed. `--dry-run` shows the messages.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -38,10 +40,11 @@ def slack_escape(text: str) -> str:
 def lines(events: list[dict], repo: str, flavor: str = "Discord") -> list[str]:
     out = []
     for e in events:
-        url = f"https://github.com/{repo}/issues/{e['n']}" if repo else ""
+        n = e.get("n")
+        url = f"https://github.com/{repo}/issues/{n}" if repo and isinstance(n, int) and not isinstance(n, bool) else ""
         if flavor == "Slack":
-            text = event_text({**e, "title": slack_escape(e.get("title", "")),
-                               "who": slack_escape(e.get("who", ""))}, at=False)
+            # Every field, not only title and who: <!channel> or <url|text> in any of them pings or links
+            text = slack_escape(event_text(e, at=False))
             out.append(f"{text} <{url}|open>" if url else text)
         else:
             # <url> in Discord = a link without a preview

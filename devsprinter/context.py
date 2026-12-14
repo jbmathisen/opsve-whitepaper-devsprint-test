@@ -15,8 +15,11 @@ Says nothing when nothing is taken by someone else (zero noise). Always exits wi
 Stale uses the team's stale time from .github/devsprinter.json (config.py; default 4 h).
 Turn off on the dashboard's Setup page or with DEVSPRINTER_NO_CONTEXT=1.
 """
+from __future__ import annotations
+
 import datetime
 import json
+import math
 import re
 import subprocess
 import sys
@@ -32,6 +35,7 @@ MARKER_RE = re.compile(r"^<!-- devsprinter actor=([A-Za-z0-9-]+) -->")
 DATA_RE = re.compile(r"<!-- devsprinter-data (\{.*?\}) -->")
 REF_RE = re.compile(r"(?:(?<![\w/])#|\bissue\s+#?)(\d{1,6})\b", re.IGNORECASE)
 FIELDS = ("session", "plan_rev", "done", "total", "milestone", "current", "ts", "type", "since")
+EVENT_TYPES = {"started", "plan", "step", "heartbeat", "done", "paused"}  # what emit.py writes
 
 QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
 issue(number:$n){state title assignees(first:10){nodes{login}}
@@ -91,15 +95,43 @@ def pulses(issue: dict) -> list[dict]:
         if d:
             try:
                 data = json.loads(d.group(1))
-            except ValueError:
+            except (ValueError, RecursionError):  # RecursionError: thousands of nested brackets
                 data = {}
-        if not isinstance(data, dict):
-            data = {}
-        p = {"actor": author, **{k: data.get(k) for k in FIELDS}}
-        if p["milestone"] is None:
-            p["milestone"] = milestone(p["done"], p["total"])
-        found.append(p)
+        found.append({"actor": author, **clean_data(data)})
     return found
+
+
+def _count(value) -> int | None:
+    """A whole number from a comment, or None. Anyone can write the comment, so nothing else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):  # json.loads accepts NaN and Infinity
+        return None
+    return max(0, min(10 ** 6, int(value)))
+
+
+def _text(value, limit: int) -> str | None:
+    """One line of text, cut short. Newlines could otherwise start a fake line for the model."""
+    if not isinstance(value, str):
+        return None
+    return " ".join(value.split())[:limit] or None
+
+
+def clean_data(data) -> dict:
+    """The data line's fields, checked: numbers are numbers, text is one short line, the event
+    type is one emit.py writes. Both what the model sees and what the board computes come from it."""
+    data = data if isinstance(data, dict) else {}
+    kind = data.get("type")
+    p = {"session": _text(data.get("session"), 80), "plan_rev": _count(data.get("plan_rev")),
+         "done": _count(data.get("done")), "total": _count(data.get("total")),
+         "milestone": _count(data.get("milestone")), "current": _text(data.get("current"), TITLE_MAX),
+         "ts": _text(data.get("ts"), 40), "since": _text(data.get("since"), 40),
+         "type": kind if isinstance(kind, str) and kind in EVENT_TYPES else None}
+    if p["total"] is not None and p["done"] is not None:
+        p["done"] = min(p["done"], p["total"])
+    if p["milestone"] not in (0, 25, 50, 75, 100):
+        p["milestone"] = milestone(p["done"], p["total"])
+    return p
 
 
 def parse_ts(ts) -> datetime.datetime | None:

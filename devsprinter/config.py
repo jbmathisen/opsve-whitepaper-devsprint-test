@@ -34,6 +34,8 @@ The dashboard's Setup page writes both. Environment variables win over the files
 (DEVSPRINTER_SIGNAL, DEVSPRINTER_NO_PUSH, DEVSPRINTER_NO_CONTEXT, DEVSPRINTER_READY_LABEL).
 Every value is checked; a broken or missing file gives the defaults.
 """
+from __future__ import annotations
+
 import base64
 import json
 import os

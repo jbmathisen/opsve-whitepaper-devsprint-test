@@ -12,6 +12,8 @@ The page shows each task's state, plan, milestone (25/50/75/100 %) and how long 
 going, the free tasks and a timeline of the latest events. Everything from GitHub is
 HTML-escaped.
 """
+from __future__ import annotations
+
 import argparse
 import html
 import json
