@@ -11,6 +11,8 @@ Devsprinter comment on the issue, so others can see the task is free.
 
 Without a GitHub remote or network it is only the local marker (with a warning).
 """
+from __future__ import annotations
+
 import argparse
 import os
 import subprocess

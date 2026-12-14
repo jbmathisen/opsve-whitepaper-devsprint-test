@@ -17,6 +17,8 @@ after the command is data, cut to 40 characters. Commands from bots are ignored.
 state and what the Action should do (assign, unassign, reply, add a label). board.py turns the
 people into rows and, in the Action, carries out the actions once per comment.
 """
+from __future__ import annotations
+
 import re
 
 COMMANDS = ("claim", "join", "release", "done", "waiting", "back", "ready")
@@ -62,7 +64,7 @@ def fold(issue: dict, masters: list[str], who_can_claim: str = "anyone",
 
     person: {"who", "role" (claim|join), "since", "last", "done", "waiting"}.
     The issue's assignees count as holders too, so /claim on an assigned task is refused.
-    action: {"comment": id, "do": assign|unassign|reply|label, "who"?, "text"?, "label"?}
+    action: {"comment": id, "ts": when, "do": assign|unassign|reply|label, "who"?, "text"?, "label"?}
     """
     masters_l = {m.lower() for m in masters}
     people: dict[str, dict] = {}
@@ -128,6 +130,9 @@ def fold(issue: dict, masters: list[str], who_can_claim: str = "anyone",
                 elif ready_label and ready_label not in labels:
                     labels.add(ready_label)
                     actions.append({"comment": cid, "do": "label", "label": ready_label})
+    when = {c.get("id") or "": c.get("createdAt") or "" for c in (issue.get("comments") or {}).get("nodes") or []}
+    for a in actions:
+        a["ts"] = when.get(a["comment"], "")
     return {"people": people, "actions": actions}
 
 
