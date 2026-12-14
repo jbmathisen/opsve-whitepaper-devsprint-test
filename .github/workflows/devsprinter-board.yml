@@ -1,10 +1,10 @@
 # Devsprinter board: keeps the pinned "Sprint board" issue current and, if they are turned on,
 # the views: feed to Discord/Slack, GitHub Projects and a static dashboard on Pages.
-# Event-driven (comments, assignees, labels and linked PRs change), plus every hour to catch
-# stale tasks and PR reviews. It also carries out comment commands (/claim, /join, /done ...):
+# Event-driven (comments, assignees and labels change), plus every hour to catch stale tasks,
+# PRs and reviews. It also carries out comment commands (/claim, /join, /done ...):
 # assigns the commenter, adds the ready label, or answers a refused command.
-# pull_request_target runs this file from the base branch and never checks out the PR's code:
-# the board only reads PRs through the API, so a stranger's PR can't run anything here.
+# Every trigger here runs this file from the default branch, and the board only reads PRs through
+# the API, so a stranger's PR can't run anything here. Don't add a pull_request trigger.
 # Settings: see docs/views.md. Everything except the board is off until a secret/variable is set.
 name: Devsprinter board
 on:
@@ -12,8 +12,6 @@ on:
     types: [created, edited, deleted]
   issues:
     types: [opened, closed, reopened, assigned, unassigned, labeled, unlabeled]
-  pull_request_target:
-    types: [opened, closed, reopened, edited, ready_for_review, converted_to_draft]
   schedule:
     - cron: "7 * * * *"
   workflow_dispatch:

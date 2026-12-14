@@ -26,12 +26,20 @@ Exit code: 1 when the PR could not be read in full, or when someone who isn't tr
 sprintmaster, not in `trusted`, not a repo collaborator) has findings, so the check shows as
 failed. Otherwise 0.
 
-Safe to run on a stranger's PR from a `pull_request_target` workflow: it reads the PR as data
-through the API and never checks out or runs the PR's code.
+`python prcheck.py --repo owner/repo --open --comment` checks every open PR that is new or has
+changed since it was last checked. That is what the workflow runs, on a schedule and on comments:
+GitHub blocks `pull_request_target` in public repos, and a `pull_request` run uses the PR's own
+version of the workflow. Besides the comment it sets a commit status, so the PR shows red or green.
+A commit without that status has not been checked. Findings don't fail the run itself; a PR that
+could not be listed, or an answer that could not be written, does.
+
+Safe on a stranger's PR: it reads the PR as data through the API and never checks out or runs
+the PR's code.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -54,6 +62,8 @@ PROTECTED_FILES = {"claude.md", "claude.local.md", "agents.md", "agents.override
 TEAM_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
 MAX_DIFF = 2_000_000
 MAX_FINDINGS = 50
+STATUS = "Devsprinter PR check"
+MAX_CHECKS = 20  # PRs read per run; the rest wait for the next one and have no status until then
 
 # Written as escapes, so this file has no invisible characters of its own
 INVISIBLE = re.compile("[\xad\u034f\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f"
@@ -292,15 +302,17 @@ def report(n: int, author: str, is_trusted: bool, files: int, found: list[dict],
     lines += ["", f"<sub>Read the PR as data: <code>gh pr diff {n}</code>. Don't check out a branch you "
                   "don't trust in an AI session: its CLAUDE.md, AGENTS.md and hooks would load. "
                   "The check shows places, never the text itself. It covers only the commit named above: "
-                  "if there are newer ones, wait for it to run again.</sub>"]
+                  "newer ones are not checked yet. It runs every hour or so, and when someone comments.</sub>"]
     return "\n".join(lines)
 
 
 def upsert_comment(repo: str, n: int, body: str) -> bool:
     existing = gh("api", f"repos/{repo}/issues/{n}/comments", "--paginate",
                   "--jq", f'.[] | select(.user.type == "Bot" and (.body | startswith("{MARKER}"))) | .id')
+    if existing is None:
+        return False  # unknown, and a second comment would leave the old one standing
     data = json.dumps({"body": body}).encode("utf-8")
-    ids = (existing or "").split()
+    ids = existing.split()
     if ids:
         return gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{ids[0]}", "--input", "-", body=data) is not None
     return gh("api", "-X", "POST", f"repos/{repo}/issues/{n}/comments", "--input", "-", body=data) is not None
@@ -360,27 +372,143 @@ def inspect(repo: str, n: int, team: dict) -> dict:
             "files": pr.get("changed_files") or len(files), "head": head, "found": found}
 
 
+def assess(repo: str, n: int, team: dict, masters: list[str]) -> dict:
+    """Read and judge one PR: {"head", "found", "state", "text", "body"}. A PR that breaks the
+    check counts as not checked, and must not keep the other PRs from being checked."""
+    try:
+        r = inspect(repo, n, team)
+    except Exception as e:  # noqa: BLE001 - the content is a stranger's
+        print(f"PR {n}: the check failed ({type(e).__name__})", file=sys.stderr)
+        r = {"author": "?", "assoc": "", "files": 0, "head": "",
+             "found": [{"kind": KIND_UNREAD, "where": "the PR (the check failed on it)"}]}
+    ok = trusted(r["author"], r["assoc"], team, masters)
+    found = r["found"]
+    if any(f["kind"] == KIND_UNREAD for f in found):
+        state, text = "error", "Not checked in full. Don't merge on the strength of this check"
+    elif found:
+        state = "success" if ok else "failure"
+        text = f"{len(found)} thing{'s' if len(found) != 1 else ''} to look at, see the comment"
+    else:
+        state, text = "success", "Nothing flagged. That is not an approval"
+    return {"head": r["head"], "found": found, "state": state, "text": text,
+            "body": report(n, r["author"], ok, r["files"], found, r["head"])}
+
+
+def open_prs(repo: str) -> list[dict] | None:
+    """Every open PR, with what can change without a new commit. None if GitHub didn't answer."""
+    rows = json_lines(gh("api", f"repos/{repo}/pulls?state=open&per_page=100", "--paginate", "--jq",
+                         ".[] | {n: .number, sha: .head.sha, base: .base.ref, title, body, "
+                         "who: .user.login, assoc: .author_association} | tojson"))
+    if rows is None or not all(isinstance(r, dict) and isinstance(r.get("n"), int)
+                               and re.fullmatch(r"[0-9a-f]{40,64}", str(r.get("sha"))) for r in rows):
+        return None
+    return rows
+
+
+def statuses(repo: str, shas: list[str]) -> dict[str, dict] | None:
+    """{sha: {"state", "description"}} of this check's status, asked for in this repo by commit:
+    only people who can write here can set one. None if GitHub didn't answer."""
+    owner, _, name = repo.partition("/")
+    out: dict[str, dict] = {}
+    for start in range(0, len(shas), 50):
+        part = shas[start:start + 50]
+        fields = " ".join(f'c{i}: object(oid: "{sha}") {{ ... on Commit {{ status {{ context(name: "{STATUS}") '
+                          "{ state description } } } }" for i, sha in enumerate(part))
+        answer = gh("api", "graphql", "-f", "query=query($owner: String!, $name: String!) "
+                    f"{{ repository(owner: $owner, name: $name) {{ {fields} }} }}",
+                    "-f", f"owner={owner}", "-f", f"name={name}")
+        try:
+            commits = json.loads(answer or "")["data"]["repository"]
+            for i, sha in enumerate(part):
+                found = ((commits.get(f"c{i}") or {}).get("status") or {}).get("context")
+                if found:
+                    out[sha] = {"state": str(found.get("state") or "").lower(),
+                                "description": found.get("description") or ""}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+    return out
+
+
+def fingerprint(sha: str, prs: list[dict], team: dict, masters: list[str]) -> str:
+    """Changes when anything the result depends on does: the commit, the PR's texts, its base
+    branch, its author's standing, the team's settings or this file."""
+    facts = [sha, sorted(prs, key=lambda p: p["n"]), team, masters,
+             hashlib.sha256(Path(__file__).read_bytes()).hexdigest()]
+    return hashlib.sha256(json.dumps(facts, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+
+
+def set_status(repo: str, sha: str, state: str, text: str) -> bool:
+    data = json.dumps({"state": state, "context": STATUS, "description": text[:140]}).encode("utf-8")
+    return gh("api", "-X", "POST", f"repos/{repo}/statuses/{sha}", "--input", "-", body=data) is not None
+
+
+def sweep(repo: str, team: dict, masters: list[str], write: bool) -> bool:
+    """Check every open PR that isn't checked as it is now. False if something could not be done."""
+    prs = open_prs(repo)
+    known = None if prs is None else statuses(repo, list(dict.fromkeys(p["sha"] for p in prs)))
+    if prs is None or known is None:
+        print("Could not read the open PRs. Nothing was checked.", file=sys.stderr)
+        return False
+    # A status belongs to a commit, and several PRs can have the same one: judge them together, so
+    # a second, clean-looking PR can't turn the first one green
+    groups: dict[str, list[dict]] = {}
+    for pr in prs:
+        groups.setdefault(pr["sha"], []).append(pr)
+    marks = {sha: fingerprint(sha, group, team, masters) for sha, group in groups.items()}
+    due = [sha for sha in groups if marks[sha] not in known.get(sha, {}).get("description", "")]
+    # New commits first and the ones that could not be read last, so those can't crowd others out
+    due.sort(key=lambda sha: (known.get(sha, {}).get("state") == "error", sha in known,
+                              min(p["n"] for p in groups[sha])))
+    done, good, left = 0, True, 0
+    for sha in due:
+        if done and done + len(groups[sha]) > MAX_CHECKS:
+            left += len(groups[sha])
+            continue
+        results = []
+        for pr in groups[sha]:
+            r = assess(repo, pr["n"], team, masters)
+            done += 1
+            print(f"PR {pr['n']} at {sha[:10]}: {r['state']}, {r['text']}")
+            if write and not upsert_comment(repo, pr["n"], r["body"]):
+                print(f"PR {pr['n']}: could not write the comment", file=sys.stderr)
+                r, good = {**r, "state": "error", "text": "Checked, but the comment could not be written"}, False
+            results.append(r)
+        worst = max(results, key=lambda r: ("success", "failure", "error").index(r["state"]))
+        if worst["state"] != "error" and any(r["head"] != sha for r in results):
+            continue  # pushed to since it was listed: this commit was not the one read
+        text = worst["text"] if worst["state"] == "error" else f"{worst['text']} · {marks[sha]}"
+        if write and known.get(sha) != {"state": worst["state"], "description": text} \
+                and not set_status(repo, sha, worst["state"], text):
+            print(f"Could not set the status on {sha[:10]}", file=sys.stderr)
+            good = False
+    print(f"{len(prs)} open, {done} checked, {left} left for the next run")
+    return good
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", required=True)
-    ap.add_argument("--pr", required=True, type=int)
-    ap.add_argument("--comment", action="store_true", help="keep one comment on the PR up to date")
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument("--pr", type=int, help="check this PR and print the report")
+    which.add_argument("--open", action="store_true", help="check every open PR that is new or has changed")
+    ap.add_argument("--comment", action="store_true",
+                    help="keep one comment on the PR up to date (with --open also a commit status)")
     ap.add_argument("--config", default=config.TEAM_FILE)
     args = ap.parse_args()
     team = config.team_at(".") if args.config == config.TEAM_FILE else \
         config.team_from_text(Path(args.config).read_text(encoding="utf-8"))
-    r = inspect(args.repo, args.pr, team)
-    ok = trusted(r["author"], r["assoc"], team, config.sprintmasters(team, args.repo))
-    body = report(args.pr, r["author"], ok, r["files"], r["found"], r["head"])
-    print(body)
+    masters = config.sprintmasters(team, args.repo)
+    if args.open:
+        sys.exit(0 if sweep(args.repo, team, masters, args.comment) else 1)
+    r = assess(args.repo, args.pr, team, masters)
+    print(r["body"])
     # Also when the PR could not be read: an older comment saying "nothing flagged" must not stay
-    commented = not args.comment or upsert_comment(args.repo, args.pr, body)
+    commented = not args.comment or upsert_comment(args.repo, args.pr, r["body"])
     if not commented:
         print("Could not write the comment on the PR.", file=sys.stderr)
-    unread = any(f["kind"] == KIND_UNREAD for f in r["found"])
-    if unread or not commented or (r["found"] and not ok):
+    if r["state"] != "success" or not commented:
         sys.exit(1)
 
 

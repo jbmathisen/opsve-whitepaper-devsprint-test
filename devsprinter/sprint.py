@@ -482,7 +482,7 @@ def do_deliver_pr(s: Sprint, n: int, fork: str | None, title: str | None, body_f
     if not url:
         return ERROR, "Could not open the PR (maybe one exists already: `gh pr list --head " + branch + "`)."
     return 0, (f"Opened {url} (Fixes #{n}) with {len(files)} file{'s' if len(files) != 1 else ''}. The board shows #{n} as in review, waiting on "
-               + ", ".join("@" + m for m in s.masters) + ". The PR check comments on it within a minute.")
+               + ", ".join("@" + m for m in s.masters) + ". The PR check comments on it within the next hours, or at once when someone comments on the PR.")
 
 
 # ---------- main ----------

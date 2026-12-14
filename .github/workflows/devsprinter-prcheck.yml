@@ -1,24 +1,36 @@
 # Devsprinter PR check: flags hidden text, active content, text aimed at an AI, protected files
 # (CI, agent instructions, hooks) and file types outside the team's content types, in one
-# comment on the PR that starts with a notice to AI reviewers. See devsprinter/prcheck.py.
+# comment on the PR that starts with a notice to AI reviewers, and as a commit status (red or
+# green). See devsprinter/prcheck.py.
 #
-# Safe on PRs from strangers: pull_request_target runs this file and prcheck.py from the BASE
-# branch, and the PR is only read as data through the API. Never add a checkout of the PR's
-# head here, and never run anything from the PR.
+# It looks at every open PR that is new or has changed: once an hour, when someone comments on
+# an issue or a PR, and when you press Run workflow. GitHub often starts scheduled runs late.
+# A commit without the status "Devsprinter PR check" has not been checked.
+#
+# Safe on PRs from strangers: every trigger here runs this file and prcheck.py from the DEFAULT
+# branch, and PRs are only read as data through the API. Don't add a pull_request trigger (it
+# runs the PR's own version of this file) or pull_request_target (GitHub blocks it in public
+# repos), never check out a PR here, and never run anything from one.
 name: Devsprinter PR check
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch:
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: write # the comment
+  statuses: write # red or green on the PR
+# One at a time. Each run looks at all open PRs, so a run that was skipped in the queue is no loss
 concurrency:
-  group: devsprinter-prcheck-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: devsprinter-prcheck
+  cancel-in-progress: false
 jobs:
   check:
+    if: github.event_name != 'issue_comment' || github.event.comment.user.type != 'Bot'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -26,9 +38,8 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - name: Check the PR (read through the API, never checked out)
-        run: python devsprinter/prcheck.py --repo "$REPO" --pr "$PR" --comment
+      - name: Check the open PRs (read through the API, never checked out)
+        run: python devsprinter/prcheck.py --repo "$REPO" --open --comment
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
